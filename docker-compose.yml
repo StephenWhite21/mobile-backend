@@ -1,17 +1,112 @@
 services:
+  # Cloudflare Tunnel -> routes api.thestephenwhite.com into Docker
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: cloudflared
+    restart: unless-stopped
+    command: tunnel run whiteserver
+    volumes:
+      - ./docker/cloudflared:/etc/cloudflared
+    networks:
+      - public
+      - internal
+      
+  # Traefik -> reverse proxy that routes Host(api.thestephenwhite.com) -> backend
+  traefik:
+    image: traefik:v3.6.4
+    container_name: traefik
+    restart: unless-stopped
+    # No host ports exposed; tunnel reaches traefik over Docker network
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./docker/traefik/traefik.yml:/traefik.yml
+      - ./docker/traefik/acme.json:/letsencrypt/acme.json
+      - ./docker/traefik/certs:/certs
+    environment:
+      - CF_DNS_API_TOKEN=${CF_DNS_API_TOKEN}
+      - CF_API_EMAIL=${CF_API_EMAIL}
+    command:
+      - "--providers.docker=true"
+      - "--providers.docker.exposedByDefault=false"
+      - "--entrypoints.web.address=:80"
+      # keep websecure if you want the tunnel to hit https://traefik:443
+      - "--entrypoints.websecure.address=:443"
+      - "--certificatesresolvers.cloudflare.acme.dnschallenge.provider=cloudflare"
+      - "--certificatesresolvers.cloudflare.acme.dnschallenge.delayBeforeCheck=0"
+      - "--certificatesresolvers.cloudflare.acme.email=${CF_API_EMAIL}"
+      - "--certificatesresolvers.cloudflare.acme.storage=/letsencrypt/acme.json"
+    networks:
+      - public
+  
+  # traefik:
+  #   image: traefik:v3.6.4
+  #   container_name: traefik
+  #   restart: unless-stopped
+  #   volumes:
+  #     - /var/run/docker.sock:/var/run/docker.sock:ro
+  #   command:
+  #     - "--entrypoints.web.address=:80"
+  #     - "--providers.docker=true"
+  #     - "--providers.docker.exposedByDefault=false"
+  #   networks:
+  #     - public
+
+  # Backend API
+  backend:
+    build:
+      context: ./backend
+    container_name: backend
+    restart: unless-stopped
+    environment:
+      - APP_ENV=pi
+      - PORT=5000
+      - DB_HOST=mysql
+      - DB_PORT=3306
+      - DB_USER=${DB_USER}
+      - DB_PASSWORD=${DB_PASSWORD}
+      - DB_NAME=${DB_NAME}
+      - DB_CONNECTION_LIMIT=10
+      - DB_QUEUE_LIMIT=0
+      - DB_SSL=DISABLED
+    depends_on:
+      - mysql
+    networks:
+      - internal
+      - public
+    volumes:
+      - ./backend/src:/app/src     # hot reload: host src -> container src
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=mobile-backend_public"
+      - "traefik.http.routers.backend.rule=Host(`api.thestephenwhite.com`)"
+      - "traefik.http.routers.backend.entrypoints=websecure"
+      - "traefik.http.routers.backend.tls.certresolver=cloudflare"
+      - "traefik.http.services.backend.loadbalancer.server.port=5000"
+  
+  # MySQL DB
   mysql:
     image: mysql:8.0
-    container_name: mysql
+    container_name: mysql_mobile
     restart: unless-stopped
     environment:
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
-      MYSQL_DATABASE: ${DB_NAME_DEV}
+      MYSQL_DATABASE: ${DB_NAME}
       MYSQL_USER: ${DB_USER}
       MYSQL_PASSWORD: ${DB_PASSWORD}
     volumes:
-      - mysql_data:/var/lib/mysql
+      - mysql_mobile_data:/var/lib/mysql
+    networks:
+      - internal
+      - public
     ports:
       - "192.168.60.5:3306:3306"
 
+networks:
+  internal:
+    driver: bridge
+    internal: true
+  public:
+    driver: bridge
+
 volumes:
-  mysql_data:
+  mysql_mobile_data:
